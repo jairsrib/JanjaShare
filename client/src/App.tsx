@@ -14,11 +14,87 @@ type SignalData =
   | { type: "answer"; sdp: RTCSessionDescriptionInit }
   | { type: "candidate"; candidate: RTCIceCandidateInit };
 
-const rtcConfig: RTCConfiguration = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" }
-  ]
-};
+// Usado apenas até o backend responder (ou se ele estiver indisponível).
+// Os servidores STUN/TURN reais (Cloudflare) vêm de /api/ice-servers.
+const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" }
+];
+
+// As credenciais TURN duram 24h no backend; renovamos bem antes disso.
+const ICE_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+// Tempo que esperamos uma conexão "failed" se recuperar antes de descartá-la.
+const PEER_FAILED_GRACE_MS = 15_000;
+
+async function fetchIceServers(): Promise<RTCIceServer[] | null> {
+  try {
+    const serverUrl = String(import.meta.env.VITE_SERVER_URL).replace(/\/+$/, "");
+    const response = await fetch(`${serverUrl}/api/ice-servers`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(6000)
+    });
+
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const data = await response.json();
+
+    if (!Array.isArray(data.iceServers) || data.iceServers.length === 0) {
+      throw new Error("Resposta sem iceServers");
+    }
+
+    console.log(
+      data.turn
+        ? "[ICE] STUN + TURN (Cloudflare) carregados"
+        : "[ICE] Backend sem TURN: usando apenas STUN"
+    );
+
+    return data.iceServers as RTCIceServer[];
+  } catch (err) {
+    console.warn("[ICE] Não foi possível obter servidores ICE:", err);
+    return null;
+  }
+}
+
+// Útil para conferir no console se a conexão está usando "relay" (TURN).
+async function logSelectedCandidate(userId: string, pc: RTCPeerConnection) {
+  try {
+    const stats = await pc.getStats();
+    let pair: RTCStats | undefined;
+
+    stats.forEach((report) => {
+      if (
+        report.type === "transport" &&
+        (report as { selectedCandidatePairId?: string }).selectedCandidatePairId
+      ) {
+        pair = stats.get(
+          (report as { selectedCandidatePairId: string }).selectedCandidatePairId
+        );
+      }
+    });
+
+    if (!pair) {
+      stats.forEach((report) => {
+        if (
+          report.type === "candidate-pair" &&
+          (report as { state?: string }).state === "succeeded" &&
+          (report as { nominated?: boolean }).nominated
+        ) {
+          pair = report;
+        }
+      });
+    }
+
+    const local = stats.get(
+      (pair as { localCandidateId?: string } | undefined)?.localCandidateId ?? ""
+    ) as { candidateType?: string; protocol?: string } | undefined;
+
+    console.log(
+      `[WebRTC] Conexão com ${userId}: candidato ${local?.candidateType ?? "?"} (${local?.protocol ?? "?"})`
+    );
+  } catch {
+    // diagnóstico apenas
+  }
+}
 
 export default function App() {
   const [roomId, setRoomId] = useState("");
@@ -44,6 +120,9 @@ export default function App() {
   const makingOffer = useRef<Map<string, boolean>>(new Map());
   const pendingCandidates =
     useRef(new Map<string, RTCIceCandidateInit[]>());
+  const iceServersRef = useRef<RTCIceServer[]>(FALLBACK_ICE_SERVERS);
+  const iceRestartTried = useRef(new Set<string>());
+  const failedTimers = useRef(new Map<string, number>());
 
   function sendSignal(to: string, data: SignalData) {
     socket.emit("signal", {
@@ -53,10 +132,52 @@ export default function App() {
     });
   }
 
+  function clearFailedTimer(userId: string) {
+    const timer = failedTimers.current.get(userId);
+
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      failedTimers.current.delete(userId);
+    }
+  }
+
+  // Host: reinicia o ICE (nova oferta com iceRestart) quando a conexão falha.
+  async function restartIceTo(userId: string) {
+    const pc = peers.current.get(userId);
+
+    if (
+      !pc ||
+      makingOffer.current.get(userId) ||
+      pc.signalingState !== "stable"
+    ) {
+      return;
+    }
+
+    makingOffer.current.set(userId, true);
+
+    try {
+      pc.restartIce();
+
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+
+      sendSignal(userId, {
+        type: "offer",
+        sdp: pc.localDescription!,
+      });
+    } catch (err) {
+      console.error("Erro ao reiniciar ICE:", err);
+    } finally {
+      makingOffer.current.set(userId, false);
+    }
+  }
+
   function closePeer(userId: string) {
     peers.current.get(userId)?.close();
     peers.current.delete(userId);
     pendingCandidates.current.delete(userId);
+    iceRestartTried.current.delete(userId);
+    clearFailedTimer(userId);
 
     setStreams((old) => {
       const next = { ...old };
@@ -73,7 +194,9 @@ export default function App() {
     const existing = peers.current.get(userId);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection(rtcConfig);
+    const pc = new RTCPeerConnection({
+      iceServers: iceServersRef.current
+    });
     peers.current.set(userId, pc);
 
     pc.onicecandidate = (event) => {
@@ -114,11 +237,42 @@ export default function App() {
 
 
     pc.onconnectionstatechange = () => {
-      if (
-        pc.connectionState === "failed" ||
-        pc.connectionState === "closed"
-      ) {
+      if (pc.connectionState === "connected") {
+        clearFailedTimer(userId);
+        iceRestartTried.current.delete(userId);
+        void logSelectedCandidate(userId, pc);
+        return;
+      }
+
+      if (pc.connectionState === "closed") {
         closePeer(userId);
+        return;
+      }
+
+      if (pc.connectionState === "failed") {
+        const isHostSharing =
+          selfRef.current === hostRef.current && sharingRef.current;
+
+        // Uma tentativa de reiniciar o ICE antes de desistir (só o host oferta).
+        if (isHostSharing && !iceRestartTried.current.has(userId)) {
+          iceRestartTried.current.add(userId);
+          void restartIceTo(userId);
+        }
+
+        if (!failedTimers.current.has(userId)) {
+          const timer = window.setTimeout(() => {
+            failedTimers.current.delete(userId);
+
+            if (
+              peers.current.get(userId) === pc &&
+              pc.connectionState !== "connected"
+            ) {
+              closePeer(userId);
+            }
+          }, PEER_FAILED_GRACE_MS);
+
+          failedTimers.current.set(userId, timer);
+        }
       }
     };
 
@@ -347,6 +501,10 @@ export default function App() {
       });
     }
 
+    // Precisa estar pronto antes de qualquer RTCPeerConnection ser criado.
+    const iceServers = await fetchIceServers();
+    if (iceServers) iceServersRef.current = iceServers;
+
     socket.emit("room:join", id, (result: {
       error?: string;
       roomId: string;
@@ -447,6 +605,9 @@ export default function App() {
     peers.current.forEach((pc) => pc.close());
     peers.current.clear();
     pendingCandidates.current.clear();
+    iceRestartTried.current.clear();
+    failedTimers.current.forEach((timer) => window.clearTimeout(timer));
+    failedTimers.current.clear();
     setStreams({});
   }
 
@@ -468,6 +629,28 @@ export default function App() {
   }
 
   
+  // Renova as credenciais TURN antes de expirarem e aplica nas conexões abertas.
+  useEffect(() => {
+    if (!joined) return;
+
+    const interval = window.setInterval(async () => {
+      const iceServers = await fetchIceServers();
+      if (!iceServers) return;
+
+      iceServersRef.current = iceServers;
+
+      peers.current.forEach((pc) => {
+        try {
+          pc.setConfiguration({ ...pc.getConfiguration(), iceServers });
+        } catch (err) {
+          console.warn("[ICE] Falha ao atualizar configuração:", err);
+        }
+      });
+    }, ICE_REFRESH_INTERVAL_MS);
+
+    return () => window.clearInterval(interval);
+  }, [joined]);
+
   useEffect(() => {
     const room = new URLSearchParams(
       window.location.search
