@@ -1,6 +1,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import TurnUsage from "./TurnUsage"; 
 import { socket } from "./socket";
 import "./App.css";
 
@@ -92,7 +93,7 @@ async function logSelectedCandidate(userId: string, pc: RTCPeerConnection) {
       `[WebRTC] Conexão com ${userId}: candidato ${local?.candidateType ?? "?"} (${local?.protocol ?? "?"})`
     );
   } catch {
-    // diagnóstico apenas
+    
   }
 }
 
@@ -754,6 +755,7 @@ const isHost = selfId === hostId;
           {error && <p className="error">{error}</p>}
         </section>
 
+        <div className="side-column">  {/* NOVO */}
         <aside className="participants-panel">
           <div className="participants-panel__header"><div><span className="eyebrow">NESTA SALA</span><h2>Participantes</h2></div><span className="participant-count">{participants.length}/5</span></div>
           <div className="participant-list">
@@ -767,6 +769,8 @@ const isHost = selfId === hostId;
           </div>
           <div className="participants-panel__tip"><span className="tip-icon">ⓘ</span><p>Compartilhe o link para convidar pessoas. <strong>Até 5 participantes.</strong></p></div>
         </aside>
+        <TurnUsage />  {/* NOVO */}
+        </div>  {/* NOVO */}
       </main>
     </div>
   );

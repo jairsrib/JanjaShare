@@ -800,3 +800,90 @@ select:focus-visible {
     animation-iteration-count: 1 !important;
   }
 }
+
+/* Indicador de consumo do Cloudflare TURN (abaixo da lista de participantes) */
+.side-column {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.side-column .participants-panel {
+  flex: 1 1 auto;
+}
+
+.turn-usage {
+  flex: 0 0 auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.turn-usage__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.turn-usage .eyebrow {
+  margin-bottom: 0;
+}
+
+.turn-usage__percent {
+  color: #b9a0fb;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.turn-usage__value {
+  margin: 8px 0 8px;
+  color: var(--subtle);
+  font-size: 10px;
+}
+
+.turn-usage__value strong {
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.turn-usage__bar {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--panel);
+}
+
+.turn-usage__bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--violet);
+  transition: width 0.4s ease;
+}
+
+.turn-usage__bar--high i {
+  background: var(--red);
+}
+
+.turn-usage__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0 0;
+  color: var(--subtle);
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.turn-usage__note {
+  margin: 8px 0 0;
+  color: var(--subtle);
+  font-size: 10px;
+}

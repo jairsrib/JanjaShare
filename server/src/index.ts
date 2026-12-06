@@ -258,6 +258,138 @@ app.get("/api/ice-servers", async (req, res) => {
     res.json({ iceServers: FALLBACK_ICE_SERVERS, turn: false });
   }
 });
+// ---------------------------------------------------------------------------
+// Consumo mensal do Cloudflare TURN (indicador na interface)
+// Docs: https://developers.cloudflare.com/realtime/turn/analytics/
+//
+// Usa a API GraphQL de analytics, que exige um token DIFERENTE do da TURN key:
+// um API token com a permissão "Account Analytics: Read".
+// ---------------------------------------------------------------------------
+const CLOUDFLARE_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID;
+const CLOUDFLARE_ANALYTICS_TOKEN = process.env.CLOUDFLARE_ANALYTICS_TOKEN;
+const TURN_FREE_TIER_GB = 1000;
+const TURN_USAGE_CACHE_MS = 5 * 60 * 1000;
+
+type TurnUsage =
+  | {
+      available: true;
+      usedGb: number;
+      limitGb: number;
+      remainingGb: number;
+      percent: number;
+      updatedAt: string;
+    }
+  | { available: false };
+
+let turnUsageCache: { value: Extract<TurnUsage, { available: true }>; fetchedAt: number } | null = null;
+let turnUsageInFlight: Promise<Extract<TurnUsage, { available: true }>> | null = null;
+
+async function fetchTurnUsage(): Promise<Extract<TurnUsage, { available: true }>> {
+  const now = new Date();
+  // Mês corrente (UTC) até hoje, que é o período da franquia gratuita.
+  const dateFrom = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+    .toISOString()
+    .slice(0, 10);
+  const dateTo = now.toISOString().slice(0, 10);
+
+  const query = `
+    query TurnUsage($accountTag: String!, $dateFrom: Date!, $dateTo: Date!) {
+      viewer {
+        accounts(filter: { accountTag: $accountTag }) {
+          callsTurnUsageAdaptiveGroups(
+            filter: { date_geq: $dateFrom, date_leq: $dateTo }
+            limit: 1
+          ) {
+            sum {
+              egressBytes
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const response = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${CLOUDFLARE_ANALYTICS_TOKEN}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      query,
+      variables: { accountTag: CLOUDFLARE_ACCOUNT_ID, dateFrom, dateTo }
+    }),
+    signal: AbortSignal.timeout(8000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`Cloudflare GraphQL respondeu HTTP ${response.status}`);
+  }
+
+  const payload = (await response.json()) as {
+    errors?: { message: string }[] | null;
+    data?: {
+      viewer?: {
+        accounts?: {
+          callsTurnUsageAdaptiveGroups?: { sum?: { egressBytes?: number } }[];
+        }[];
+      };
+    };
+  };
+
+  if (payload.errors?.length) {
+    throw new Error(`Cloudflare GraphQL: ${payload.errors[0].message}`);
+  }
+
+  const groups = payload.data?.viewer?.accounts?.[0]?.callsTurnUsageAdaptiveGroups ?? [];
+  const egressBytes = groups.reduce(
+    (total, group) => total + (group.sum?.egressBytes ?? 0),
+    0
+  );
+
+  const usedGb = egressBytes / 1e9;
+  const remainingGb = Math.max(TURN_FREE_TIER_GB - usedGb, 0);
+
+  return {
+    available: true,
+    usedGb: Number(usedGb.toFixed(3)),
+    limitGb: TURN_FREE_TIER_GB,
+    remainingGb: Number(remainingGb.toFixed(3)),
+    percent: Math.min((usedGb / TURN_FREE_TIER_GB) * 100, 100),
+    updatedAt: new Date().toISOString()
+  };
+}
+
+app.get("/api/turn-usage", async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
+  if (!CLOUDFLARE_ACCOUNT_ID || !CLOUDFLARE_ANALYTICS_TOKEN) {
+    res.json({ available: false } satisfies TurnUsage);
+    return;
+  }
+
+  // Responde do cache para não consultar a Cloudflare a cada visita.
+  if (turnUsageCache && Date.now() - turnUsageCache.fetchedAt < TURN_USAGE_CACHE_MS) {
+    res.json(turnUsageCache.value);
+    return;
+  }
+
+  try {
+    // Evita várias consultas simultâneas quando o cache expira.
+    turnUsageInFlight ??= fetchTurnUsage().finally(() => {
+      turnUsageInFlight = null;
+    });
+
+    const value = await turnUsageInFlight;
+    turnUsageCache = { value, fetchedAt: Date.now() };
+    res.json(value);
+  } catch (err) {
+    console.error("[USAGE] Falha ao obter consumo do TURN:", err);
+
+    // Prefere o último valor conhecido (com o horário real dele) a esconder o indicador.
+    res.json(turnUsageCache?.value ?? ({ available: false } satisfies TurnUsage));
+  }
+});
 
 app.get("/health", (_req, res) => {
   res.json({ status: "ok" });
