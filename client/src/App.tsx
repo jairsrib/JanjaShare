@@ -1,7 +1,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import TurnUsage from "./TurnUsage"; 
+import TurnUsage from "./TurnUsage";
+import StagePlayer from "./StagePlayer"; 
 import { socket } from "./socket";
 import "./App.css";
 
@@ -723,13 +724,9 @@ const isHost = selfId === hostId;
             </div>
           </div>
 
-          <div className="stage" ref={(el) => { if (el) { /* fullscreen target */ } }}>
+          <div className={`stage${isSharingScreen || (remoteStream && remoteId && watching[remoteId]) ? " stage--playing" : ""}`} ref={(el) => { if (el) { /* fullscreen target */ } }}>
             {isSharingScreen ? (
-              <>
-                <video autoPlay className="stage__video" muted playsInline ref={(el) => { if (el && screenRef.current && el.srcObject !== screenRef.current) el.srcObject = screenRef.current; }} />
-                <div className="stage__status"><span className="live-dot" /> Sua tela</div>
-                <button className="button button--ghost stage__fullscreen" aria-label="Tela cheia" title="Tela cheia" onClick={(e) => void toggleFullscreen(e.currentTarget.parentElement)}>⛶</button>
-              </>
+              <StagePlayer key="local" muted sublabel="Sua tela" onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el && screenRef.current && el.srcObject !== screenRef.current) el.srcObject = screenRef.current; }} />
             ) : remoteStream && remoteId && !watching[remoteId] ? (
               <div className="empty-state transmission-state">
                 <div className="empty-state__icon empty-state__icon--live"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span className="live-dot" /></div>
@@ -738,11 +735,7 @@ const isHost = selfId === hostId;
                 <small>O áudio e o vídeo começam após o seu clique</small>
               </div>
             ) : remoteStream && remoteId && watching[remoteId] ? (
-              <>
-                <video autoPlay className="stage__video" playsInline ref={(el) => { if (el) { if (el.srcObject !== remoteStream) el.srcObject = remoteStream; el.muted = false; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } }} />
-                <div className="stage__status"><span className="live-dot" /> Transmissão ao vivo</div>
-                <button className="button button--ghost stage__fullscreen" aria-label="Tela cheia" title="Tela cheia" onClick={(e) => void toggleFullscreen(e.currentTarget.parentElement)}>⛶</button>
-              </>
+              <StagePlayer key="remote" onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el) { if (el.srcObject !== remoteStream) el.srcObject = remoteStream; el.muted = false; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } }} />
             ) : (
               <div className="empty-state">
                 <div className="empty-state__icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
