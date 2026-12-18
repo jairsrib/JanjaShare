@@ -45,6 +45,29 @@ const AUTO_LEVELS: AutoLevel[] = [
 
 const AUTO_START_LEVEL = 1; // começa em 720p e sobe se a conexão permitir
 
+// Orçamento total de upload de quem transmite, dividido entre os espectadores.
+// Na malha P2P cada espectador recebe uma cópia própria do vídeo, então sem esse
+// teto o upload cresce com o número de pessoas até saturar e piorar para todos.
+// Configurável por VITE_UPLOAD_BUDGET_MBPS (padrão: 20 Mbps).
+const UPLOAD_BUDGET_BPS =
+  (Number(import.meta.env.VITE_UPLOAD_BUDGET_MBPS) || 20) * 1_000_000;
+// Abaixo disso a tela fica ilegível; preferimos arriscar um pouco de congestionamento.
+const MIN_VIEWER_BITRATE = 600_000;
+// Um degrau ainda é usado se o teto chegar a 85% do bitrate dele (ex.: 720p a 2,2 Mbps).
+const LEVEL_FIT_RATIO = 0.85;
+
+// Bitrate máximo por espectador, dado quantos estão recebendo a transmissão.
+export function perViewerBitrateCeiling(viewers: number) {
+  return Math.max(
+    MIN_VIEWER_BITRATE,
+    Math.floor(UPLOAD_BUDGET_BPS / Math.max(1, viewers))
+  );
+}
+
+function levelFits(level: AutoLevel, ceiling: number) {
+  return ceiling >= level.maxBitrate * LEVEL_FIT_RATIO;
+}
+
 const SAMPLE_INTERVAL_MS = 2000;
 const BAD_SAMPLES_TO_DOWNGRADE = 2; // ~4 s de conexão ruim
 const GOOD_SAMPLES_TO_UPGRADE = 5; // ~10 s de conexão boa
@@ -97,8 +120,13 @@ export async function setVideoEncoding(
   }
 }
 
-export function applyManualEncoding(pc: RTCPeerConnection, quality: ManualQuality) {
-  return setVideoEncoding(pc, MANUAL_PRESETS[quality].maxBitrate, 1);
+// Na qualidade manual a resolução escolhida é mantida; só o bitrate respeita o teto.
+export function applyManualEncoding(
+  pc: RTCPeerConnection,
+  quality: ManualQuality,
+  ceiling: number
+) {
+  return setVideoEncoding(pc, Math.min(MANUAL_PRESETS[quality].maxBitrate, ceiling), 1);
 }
 
 // Ajusta a captura (resolução real da faixa), compartilhada por todas as conexões.
@@ -194,9 +222,11 @@ export type AdaptiveMonitor = { stop: () => void };
 export function startAdaptiveQuality(
   pc: RTCPeerConnection,
   getSourceHeight: () => number,
+  // Teto de bitrate deste espectador (varia com o número de espectadores).
+  getCeiling: () => number,
   onLevelChange: (label: string) => void
 ): AdaptiveMonitor {
-  let level = AUTO_START_LEVEL;
+  let level = fittingLevel(AUTO_START_LEVEL);
   let previous: Sample | null = null;
   let badCount = 0;
   let goodCount = 0;
@@ -207,15 +237,33 @@ export function startAdaptiveQuality(
   let busy = false;
   const startedAt = Date.now();
 
-  async function apply() {
+  // Primeiro degrau, a partir de `from`, que cabe no teto atual.
+  function fittingLevel(from: number) {
+    const ceiling = getCeiling();
+    let index = from;
+    while (index < AUTO_LEVELS.length - 1 && !levelFits(AUTO_LEVELS[index], ceiling)) {
+      index += 1;
+    }
+    return index;
+  }
+
+  // Aplica o degrau atual; sem mudança real, setVideoEncoding não faz nada.
+  async function encode() {
     const target = AUTO_LEVELS[level];
     const sourceHeight = getSourceHeight() || target.height;
     const scale = Math.max(1, sourceHeight / target.height);
+    const bitrate = Math.min(target.maxBitrate, getCeiling());
 
+    await setVideoEncoding(pc, bitrate, Number(scale.toFixed(3)));
+    return { sourceHeight, bitrate };
+  }
+
+  async function apply() {
+    const target = AUTO_LEVELS[level];
+    const { sourceHeight, bitrate } = await encode();
     const label = sourceHeight < target.height ? `${sourceHeight}p` : target.label;
 
-    await setVideoEncoding(pc, target.maxBitrate, Number(scale.toFixed(3)));
-    console.log(`[Qualidade] Automática: ${label} (até ${target.maxBitrate / 1e6} Mbps)`);
+    console.log(`[Qualidade] Automática: ${label} (até ${(bitrate / 1e6).toFixed(1)} Mbps)`);
     onLevelChange(label);
   }
 
@@ -224,6 +272,20 @@ export function startAdaptiveQuality(
     busy = true;
 
     try {
+      // Entrou mais gente assistindo: desce na hora para caber no orçamento de upload.
+      const fitting = fittingLevel(level);
+      if (fitting !== level) {
+        level = fitting;
+        lastChange = Date.now();
+        badCount = 0;
+        goodCount = 0;
+        await apply();
+        return;
+      }
+
+      // O teto pode ter mudado sem trocar de degrau (bitrate dentro do degrau).
+      await encode();
+
       const report = await readReport(pc);
       const sample = report.sample;
       if (!sample || stopped) return;
@@ -239,6 +301,7 @@ export function startAdaptiveQuality(
       const lower = AUTO_LEVELS[level + 1];
       const higher = AUTO_LEVELS[level - 1];
       const available = report.availableBitrate;
+      const ceiling = getCeiling();
 
       const now = Date.now();
       const warmingUp = now - startedAt < WARMUP_MS;
@@ -248,7 +311,7 @@ export function startAdaptiveQuality(
       const bandwidthLimited =
         report.limitation === "bandwidth" &&
         available !== undefined &&
-        available < current.maxBitrate * 0.7;
+        available < Math.min(current.maxBitrate, ceiling) * 0.7;
 
       const congested =
         lossRate > LOSS_BAD ||
@@ -282,7 +345,12 @@ export function startAdaptiveQuality(
         badCount = 0;
         goodCount = 0;
         await apply();
-      } else if (higher && goodCount >= GOOD_SAMPLES_TO_UPGRADE && now - lastChange > upgradeHold) {
+      } else if (
+        higher &&
+        levelFits(higher, ceiling) &&
+        goodCount >= GOOD_SAMPLES_TO_UPGRADE &&
+        now - lastChange > upgradeHold
+      ) {
         // Não sobe acima da resolução capturada.
         const sourceHeight = getSourceHeight();
         if (sourceHeight && sourceHeight < higher.height && sourceHeight <= current.height) return;

@@ -6,6 +6,7 @@ import QualitySelect from "./QualitySelect";
 import {
   applyCaptureConstraints,
   applyManualEncoding,
+  perViewerBitrateCeiling,
   startAdaptiveQuality,
   CAPTURE_FRAME_RATE,
   QUALITY_OPTIONS
@@ -27,9 +28,16 @@ type SignalData = (
   | { type: "offer"; sdp: RTCSessionDescriptionInit }
   | { type: "answer"; sdp: RTCSessionDescriptionInit }
   | { type: "candidate"; candidate: RTCIceCandidateInit }
+  // Espectador pede (ou dispensa) a transmissão: o vídeo só é enviado sob demanda.
+  | { type: "watch" }
+  | { type: "unwatch" }
 ) & { role?: SignalRole };
 
-const MAX_PARTICIPANTS = 5;
+// Usado até o servidor informar o limite real da sala (variável MAX_PARTICIPANTS).
+const DEFAULT_MAX_PARTICIPANTS = 10;
+
+// Se quem transmite não responder ao pedido para assistir, volta ao botão.
+const WATCH_TIMEOUT_MS = 20_000;
 
 function peerKey(direction: Direction, userId: string) {
   return `${direction}:${userId}`;
@@ -135,6 +143,7 @@ export default function App() {
   // Degrau atual da qualidade automática para cada espectador.
   const [autoLevels, setAutoLevels] = useState<Record<string, string>>({});
   const [watching, setWatching] = useState<Record<string, boolean>>({});
+  const [maxParticipants, setMaxParticipants] = useState(DEFAULT_MAX_PARTICIPANTS);
 
 
   const screenRef = useRef<MediaStream | null>(null);
@@ -152,6 +161,45 @@ export default function App() {
   const iceRestartTried = useRef(new Set<string>());
   const failedTimers = useRef(new Map<string, number>());
   const adaptiveMonitors = useRef(new Map<string, AdaptiveMonitor>());
+  const watchTimers = useRef(new Map<string, number>());
+
+  function clearWatchTimer(userId: string) {
+    const timer = watchTimers.current.get(userId);
+
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      watchTimers.current.delete(userId);
+    }
+  }
+
+  // Quantos espectadores recebem a minha transmissão agora.
+  function outgoingViewers() {
+    let count = 0;
+    for (const key of peers.current.keys()) {
+      if (key.startsWith("out:")) count += 1;
+    }
+    return count;
+  }
+
+  // Bitrate máximo por espectador: o orçamento de upload dividido entre eles.
+  function viewerCeiling() {
+    return perViewerBitrateCeiling(outgoingViewers());
+  }
+
+  // Na qualidade manual reaplica o teto quando o número de espectadores muda.
+  // (Na automática o monitor de cada conexão já relê o teto a cada amostra.)
+  function rebalanceOutgoing() {
+    const selected = qualityRef.current;
+    if (selected === "auto") return;
+
+    const ceiling = viewerCeiling();
+
+    for (const [key, pc] of peers.current) {
+      if (key.startsWith("out:") && pc.connectionState === "connected") {
+        void applyManualEncoding(pc, selected, ceiling);
+      }
+    }
+  }
 
   function sendSignal(to: string, direction: Direction, data: SignalData) {
     socket.emit("signal", {
@@ -195,12 +243,13 @@ export default function App() {
       const monitor = startAdaptiveQuality(
         pc,
         () => screenRef.current?.getVideoTracks()[0]?.getSettings().height ?? 0,
+        viewerCeiling,
         (label) => setAutoLevels((old) => old[userId] === label ? old : { ...old, [userId]: label })
       );
 
       adaptiveMonitors.current.set(userId, monitor);
     } else {
-      void applyManualEncoding(pc, selected);
+      void applyManualEncoding(pc, selected, viewerCeiling());
     }
   }
 
@@ -238,6 +287,7 @@ export default function App() {
 
   function closePeer(userId: string, direction: Direction) {
     const key = peerKey(direction, userId);
+    const existed = peers.current.has(key);
 
     peers.current.get(key)?.close();
     peers.current.delete(key);
@@ -248,8 +298,24 @@ export default function App() {
 
     if (direction === "out") {
       stopAdaptive(userId);
+      // Um espectador a menos: sobra orçamento de upload para os outros.
+      rebalanceOutgoing();
       return;
     }
+
+    clearWatchTimer(userId);
+
+    // Avisa quem transmite para liberar o upload na hora (sem esperar o ICE expirar).
+    if (existed && socket.connected && roomRef.current) {
+      sendSignal(userId, "in", { type: "unwatch" });
+    }
+
+    setWatching((old) => {
+      if (!(userId in old)) return old;
+      const next = { ...old };
+      delete next[userId];
+      return next;
+    });
 
     setStreams((old) => {
       if (!(userId in old)) return old;
@@ -257,6 +323,29 @@ export default function App() {
       delete next[userId];
       return next;
     });
+  }
+
+  // Espectador: pede a transmissão de `userId` (o vídeo só é enviado a partir daqui).
+  function watchSharer(userId: string) {
+    // Descarta uma conexão de recebimento antiga antes de pedir de novo.
+    if (peers.current.has(peerKey("in", userId))) closePeer(userId, "in");
+
+    setWatching((old) => ({ ...old, [userId]: true }));
+    sendSignal(userId, "in", { type: "watch" });
+
+    clearWatchTimer(userId);
+    watchTimers.current.set(userId, window.setTimeout(() => {
+      watchTimers.current.delete(userId);
+
+      const pc = peers.current.get(peerKey("in", userId));
+      if (pc?.connectionState === "connected") return;
+
+      // Sem conexão ainda, o closePeer não avisaria quem transmite.
+      if (!pc) sendSignal(userId, "in", { type: "unwatch" });
+      // Também limpa o estado "assistindo" e volta ao botão.
+      closePeer(userId, "in");
+      setError("A transmissão não respondeu. Tente assistir novamente.");
+    }, WATCH_TIMEOUT_MS));
   }
 
   function removeParticipant(userId: string) {
@@ -331,7 +420,12 @@ export default function App() {
         iceRestartTried.current.delete(key);
         void logSelectedCandidate(userId, pc);
 
-        if (direction === "out") applyQualityToPeer(userId);
+        if (direction === "out") {
+          applyQualityToPeer(userId);
+          rebalanceOutgoing();
+        } else {
+          clearWatchTimer(userId);
+        }
         return;
       }
 
@@ -441,6 +535,21 @@ export default function App() {
     from: string,
     data: SignalData
   ) {
+    // Pedidos de espectadores (só fazem sentido para quem está transmitindo).
+    if (data.type === "watch") {
+      if (!sharingRef.current) return;
+
+      // Conexão antiga com esse espectador (ex.: falhou) é descartada.
+      closePeer(from, "out");
+      await offerTo(from);
+      return;
+    }
+
+    if (data.type === "unwatch") {
+      closePeer(from, "out");
+      return;
+    }
+
     const direction = directionFor(from, data);
     const key = peerKey(direction, from);
 
@@ -512,10 +621,7 @@ export default function App() {
           ? old
           : [...old, message.userId]
       );
-
-      if (sharingRef.current) {
-        void offerTo(message.userId);
-      }
+      // A transmissão só é enviada quando a pessoa clicar em "Assistir".
     }
 
     function onShareStarted(message: { userId: string }) {
@@ -658,6 +764,7 @@ export default function App() {
       selfId: string;
       participants: string[];
       sharers?: string[];
+      maxParticipants?: number;
     }) => {
       if (result.error) {
         setError(result.error);
@@ -673,6 +780,7 @@ export default function App() {
       setSelfId(result.selfId);
       setParticipants(result.participants);
       setSharers(result.sharers ?? []);
+      if (result.maxParticipants) setMaxParticipants(result.maxParticipants);
       setJoined(true);
     });
   }
@@ -729,13 +837,8 @@ export default function App() {
 
       stream.getVideoTracks()[0].onended = stopSharing;
 
+      // Ninguém recebe vídeo ainda: cada espectador pede ao clicar em "Assistir".
       socket.emit("share:started", roomRef.current);
-
-      for (const userId of participants) {
-        if (userId !== selfRef.current) {
-          await offerTo(userId);
-        }
-      }
     } catch (err) {
       console.error(err);
       setError("Compartilhamento cancelado ou indisponível.");
@@ -772,6 +875,8 @@ export default function App() {
     failedTimers.current.clear();
     adaptiveMonitors.current.forEach((monitor) => monitor.stop());
     adaptiveMonitors.current.clear();
+    watchTimers.current.forEach((timer) => window.clearTimeout(timer));
+    watchTimers.current.clear();
 
     socket.disconnect();
 
@@ -844,7 +949,7 @@ export default function App() {
               <button className="button button--secondary" type="submit">Entrar</button>
             </form>
             {error && <p className="error">{error}</p>}
-            <p className="home-footnote">Até {MAX_PARTICIPANTS} participantes por sala · Sem instalação</p>
+            <p className="home-footnote">Até {maxParticipants} participantes por sala · Sem instalação</p>
           </section>
         </main>
       </div>
@@ -865,7 +970,7 @@ export default function App() {
 
   const isSharingScreen = sharing && !!screenRef.current;
   const tileCount = remoteSharers.length + (isSharingScreen ? 1 : 0);
-  const gridColumns = tileCount <= 1 ? 1 : tileCount <= 4 ? 2 : 3;
+  const gridColumns = tileCount <= 1 ? 1 : tileCount <= 4 ? 2 : tileCount <= 9 ? 3 : 4;
   const gridRows = Math.max(1, Math.ceil(tileCount / gridColumns));
   const compactTiles = tileCount > 1;
 
@@ -927,17 +1032,17 @@ export default function App() {
 
                   return (
                     <div className="stage-tile" key={id}>
-                      {!stream ? (
-                        <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
-                          <div className="empty-state__icon"><span className="spinner" aria-hidden="true" /></div>
-                          <div><h1>Conectando à transmissão</h1><p>{name} está compartilhando a tela.</p></div>
-                        </div>
-                      ) : !watching[id] ? (
+                      {!watching[id] ? (
                         <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
                           <div className="empty-state__icon empty-state__icon--live"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span className="live-dot" /></div>
                           <div><h1>Transmissão disponível</h1><p><strong>{name}</strong> está compartilhando a tela.</p></div>
-                          <button className="button button--primary" onClick={() => setWatching((old) => ({ ...old, [id]: true }))}>▶ Assistir transmissão</button>
+                          <button className="button button--primary" onClick={() => watchSharer(id)}>▶ Assistir transmissão</button>
                           <small>O áudio e o vídeo começam após o seu clique</small>
+                        </div>
+                      ) : !stream ? (
+                        <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
+                          <div className="empty-state__icon"><span className="spinner" aria-hidden="true" /></div>
+                          <div><h1>Conectando à transmissão</h1><p>{name} está compartilhando a tela.</p></div>
                         </div>
                       ) : (
                         <StagePlayer audioControls pictureInPicture sublabel={sublabel} onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el) { if (el.srcObject !== stream) { el.srcObject = stream; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } } }} />
@@ -960,7 +1065,7 @@ export default function App() {
 
         <div className="side-column">
         <aside className="participants-panel">
-          <div className="participants-panel__header"><div><span className="eyebrow">NESTA SALA</span><h2>Participantes</h2></div><span className="participant-count">{participants.length}/{MAX_PARTICIPANTS}</span></div>
+          <div className="participants-panel__header"><div><span className="eyebrow">NESTA SALA</span><h2>Participantes</h2></div><span className="participant-count">{participants.length}/{maxParticipants}</span></div>
           <div className="participant-list">
             {participants.map((id) => {
               const participantIsHost = id === hostId;
@@ -971,7 +1076,7 @@ export default function App() {
             })}
             {participants.length === 0 && <p className="participant-empty">Nenhum participante conectado.</p>}
           </div>
-          <div className="participants-panel__tip"><span className="tip-icon">ⓘ</span><p>Compartilhe o link para convidar pessoas. <strong>Até {MAX_PARTICIPANTS} participantes.</strong></p></div>
+          <div className="participants-panel__tip"><span className="tip-icon">ⓘ</span><p>Compartilhe o link para convidar pessoas. <strong>Até {maxParticipants} participantes.</strong></p></div>
         </aside>
         <TurnUsage />
         </div>

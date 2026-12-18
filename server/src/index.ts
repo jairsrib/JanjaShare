@@ -38,6 +38,15 @@ type Room = {
 
 const rooms = new Map<string, Room>();
 
+// Limite de pessoas por sala (configurável pela variável MAX_PARTICIPANTS).
+// A mídia é P2P em malha: quem transmite envia uma cópia para cada espectador,
+// então valores bem acima de ~10 pedem uma arquitetura com SFU.
+const DEFAULT_MAX_PARTICIPANTS = 10;
+const MAX_PARTICIPANTS = (() => {
+  const value = Number(process.env.MAX_PARTICIPANTS);
+  return Number.isInteger(value) && value >= 2 ? value : DEFAULT_MAX_PARTICIPANTS;
+})();
+
 io.on("connection", (socket) => {
   socket.on("room:join", (roomId: string, callback) => {
     if (
@@ -50,7 +59,7 @@ io.on("connection", (socket) => {
 
     let room = rooms.get(roomId);
 
-    if (room && room.participants.size >= 5) {
+    if (room && room.participants.size >= MAX_PARTICIPANTS) {
       callback({ error: "Sala cheia." });
       return;
     }
@@ -71,6 +80,7 @@ io.on("connection", (socket) => {
       roomId,
       hostId: room.hostId,
       selfId: socket.id,
+      maxParticipants: MAX_PARTICIPANTS,
       participants: [...room.participants],
       sharers: [...room.sharers]
     });
@@ -396,7 +406,7 @@ app.get("/api/turn-usage", async (_req, res) => {
 });
 
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok" });
+  res.json({ status: "ok", maxParticipants: MAX_PARTICIPANTS });
 });
 
 app.get("/api/rooms/new", (_req, res) => {
