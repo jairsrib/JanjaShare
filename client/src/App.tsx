@@ -331,6 +331,7 @@ export default function App() {
     if (peers.current.has(peerKey("in", userId))) closePeer(userId, "in");
 
     setWatching((old) => ({ ...old, [userId]: true }));
+    console.log("[WebRTC] Pedindo a transmissão de:", userId);
     sendSignal(userId, "in", { type: "watch" });
 
     clearWatchTimer(userId);
@@ -537,6 +538,7 @@ export default function App() {
   ) {
     // Pedidos de espectadores (só fazem sentido para quem está transmitindo).
     if (data.type === "watch") {
+      console.log("[WebRTC] Pedido para assistir recebido de:", from, sharingRef.current ? "" : "(ignorado: não estou transmitindo)");
       if (!sharingRef.current) return;
 
       // Conexão antiga com esse espectador (ex.: falhou) é descartada.
