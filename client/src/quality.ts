@@ -120,6 +120,29 @@ export async function setVideoEncoding(
   }
 }
 
+// Pausa/retoma o envio (vídeo e áudio) para UM espectador sem fechar a conexão:
+// com `active: false` o navegador não codifica nem envia mídia por esse caminho,
+// e ao retomar gera um quadro completo na hora, sem renegociar.
+export async function setSendingActive(pc: RTCPeerConnection, active: boolean) {
+  await Promise.all(
+    pc.getSenders().map(async (sender) => {
+      if (!sender.track) return;
+
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) return;
+      if (params.encodings.every((encoding) => encoding.active === active)) return;
+
+      for (const encoding of params.encodings) encoding.active = active;
+
+      try {
+        await sender.setParameters(params);
+      } catch (err) {
+        console.warn("[WebRTC] Não foi possível pausar/retomar o envio:", err);
+      }
+    })
+  );
+}
+
 // Na qualidade manual a resolução escolhida é mantida; só o bitrate respeita o teto.
 export function applyManualEncoding(
   pc: RTCPeerConnection,

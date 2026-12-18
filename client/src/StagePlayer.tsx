@@ -11,7 +11,17 @@ type StagePlayerProps = {
   // Transmissões recebidas: volume local e Picture-in-Picture.
   audioControls?: boolean;
   pictureInPicture?: boolean;
+  // Parar de assistir esta transmissão (continua na sala; quem transmite não é afetado).
+  onClose?: () => void;
 };
+
+function CloseIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 6l12 12M18 6 6 18" />
+    </svg>
+  );
+}
 
 const IDLE_TIMEOUT_MS = 3000;
 const DEFAULT_RATIO = 16 / 9;
@@ -40,7 +50,8 @@ export default function StagePlayer({
   muted,
   sublabel,
   audioControls,
-  pictureInPicture
+  pictureInPicture,
+  onClose
 }: StagePlayerProps) {
   const playerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -277,6 +288,26 @@ export default function StagePlayer({
       )}
 
       <div className="player__shade" />
+
+      {onClose && (
+        <button
+          type="button"
+          className="player__control player__close"
+          aria-label="Parar de assistir esta transmissão"
+          title="Parar de assistir (você continua na sala)"
+          onMouseEnter={() => holdControls(true)}
+          onMouseLeave={() => holdControls(volumeOpen)}
+          onClick={async () => {
+            // Sai da tela cheia antes de remover o player.
+            if (document.fullscreenElement === playerRef.current) {
+              await document.exitFullscreen().catch(() => undefined);
+            }
+            onClose();
+          }}
+        >
+          <CloseIcon />
+        </button>
+      )}
 
       <div
         className="player__controls"

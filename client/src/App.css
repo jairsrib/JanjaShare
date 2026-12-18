@@ -218,6 +218,21 @@
   opacity: 0;
 }
 
+/* Fechar (parar de assistir): canto superior direito, mesmo estilo dos controles. */
+.player__close,
+.tile-close {
+  position: absolute;
+  z-index: 4;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+}
+
+.player.is-idle .player__close {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
 .stage .player:fullscreen {
   width: 100vw;
   height: 100vh;

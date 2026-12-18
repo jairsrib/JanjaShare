@@ -7,6 +7,7 @@ import {
   applyCaptureConstraints,
   applyManualEncoding,
   perViewerBitrateCeiling,
+  setSendingActive,
   startAdaptiveQuality,
   CAPTURE_FRAME_RATE,
   QUALITY_OPTIONS
@@ -28,8 +29,11 @@ type SignalData = (
   | { type: "offer"; sdp: RTCSessionDescriptionInit }
   | { type: "answer"; sdp: RTCSessionDescriptionInit }
   | { type: "candidate"; candidate: RTCIceCandidateInit }
-  // Espectador pede (ou dispensa) a transmissão: o vídeo só é enviado sob demanda.
+  // Espectador controla a transmissão que recebe (o vídeo só é enviado sob demanda):
+  // "watch" = enviar/retomar, "pause" = parar de enviar mas manter a conexão,
+  // "unwatch" = a conexão do espectador acabou (pode descartar).
   | { type: "watch" }
+  | { type: "pause" }
   | { type: "unwatch" }
 ) & { role?: SignalRole };
 
@@ -162,6 +166,8 @@ export default function App() {
   const failedTimers = useRef(new Map<string, number>());
   const adaptiveMonitors = useRef(new Map<string, AdaptiveMonitor>());
   const watchTimers = useRef(new Map<string, number>());
+  // Quem transmite: espectadores que fecharam a transmissão (conexão mantida, envio pausado).
+  const pausedViewers = useRef(new Set<string>());
 
   function clearWatchTimer(userId: string) {
     const timer = watchTimers.current.get(userId);
@@ -172,11 +178,11 @@ export default function App() {
     }
   }
 
-  // Quantos espectadores recebem a minha transmissão agora.
+  // Quantos espectadores recebem a minha transmissão agora (pausados não contam).
   function outgoingViewers() {
     let count = 0;
     for (const key of peers.current.keys()) {
-      if (key.startsWith("out:")) count += 1;
+      if (key.startsWith("out:") && !pausedViewers.current.has(key.slice(4))) count += 1;
     }
     return count;
   }
@@ -195,7 +201,11 @@ export default function App() {
     const ceiling = viewerCeiling();
 
     for (const [key, pc] of peers.current) {
-      if (key.startsWith("out:") && pc.connectionState === "connected") {
+      if (
+        key.startsWith("out:") &&
+        !pausedViewers.current.has(key.slice(4)) &&
+        pc.connectionState === "connected"
+      ) {
         void applyManualEncoding(pc, selected, ceiling);
       }
     }
@@ -236,6 +246,12 @@ export default function App() {
     stopAdaptive(userId);
 
     if (!pc || pc.connectionState !== "connected") return;
+
+    // Espectador fechou a transmissão: nada é enviado, nada a ajustar.
+    if (pausedViewers.current.has(userId)) {
+      void setSendingActive(pc, false);
+      return;
+    }
 
     const selected = qualityRef.current;
 
@@ -298,6 +314,7 @@ export default function App() {
 
     if (direction === "out") {
       stopAdaptive(userId);
+      pausedViewers.current.delete(userId);
       // Um espectador a menos: sobra orçamento de upload para os outros.
       rebalanceOutgoing();
       return;
@@ -326,9 +343,12 @@ export default function App() {
   }
 
   // Espectador: pede a transmissão de `userId` (o vídeo só é enviado a partir daqui).
+  // Se a conexão já existe (a pessoa tinha fechado a transmissão), só pede para retomar.
   function watchSharer(userId: string) {
-    // Descarta uma conexão de recebimento antiga antes de pedir de novo.
-    if (peers.current.has(peerKey("in", userId))) closePeer(userId, "in");
+    const existing = peers.current.get(peerKey("in", userId));
+
+    // Conexão de recebimento que caiu é descartada antes de pedir de novo.
+    if (existing && existing.connectionState !== "connected") closePeer(userId, "in");
 
     setWatching((old) => ({ ...old, [userId]: true }));
     console.log("[WebRTC] Pedindo a transmissão de:", userId);
@@ -347,6 +367,23 @@ export default function App() {
       closePeer(userId, "in");
       setError("A transmissão não respondeu. Tente assistir novamente.");
     }, WATCH_TIMEOUT_MS));
+  }
+
+  // Espectador: fecha a transmissão de `userId` só para mim. Continuo na sala, a
+  // conexão e o stream são mantidos (reabrir é instantâneo) e quem transmite apenas
+  // pausa o envio para mim; os outros espectadores não são afetados.
+  function stopWatching(userId: string) {
+    clearWatchTimer(userId);
+
+    setWatching((old) => {
+      if (!(userId in old)) return old;
+      const next = { ...old };
+      delete next[userId];
+      return next;
+    });
+
+    console.log("[WebRTC] Parando de assistir:", userId);
+    sendSignal(userId, "in", { type: "pause" });
   }
 
   function removeParticipant(userId: string) {
@@ -541,9 +578,39 @@ export default function App() {
       console.log("[WebRTC] Pedido para assistir recebido de:", from, sharingRef.current ? "" : "(ignorado: não estou transmitindo)");
       if (!sharingRef.current) return;
 
-      // Conexão antiga com esse espectador (ex.: falhou) é descartada.
+      const key = peerKey("out", from);
+      const existing = peers.current.get(key);
+      pausedViewers.current.delete(from);
+
+      // Espectador que tinha fechado a transmissão: só retoma o envio (sem renegociar).
+      if (existing && existing.connectionState === "connected") {
+        await setSendingActive(existing, true);
+        applyQualityToPeer(from);
+        rebalanceOutgoing();
+        return;
+      }
+
+      // Ainda conectando: o pedido já está sendo atendido (desfaz uma pausa recente).
+      if (existing && (existing.connectionState === "new" || existing.connectionState === "connecting")) {
+        await setSendingActive(existing, true);
+        return;
+      }
+
+      // Conexão antiga que falhou é descartada.
       closePeer(from, "out");
       await offerTo(from);
+      return;
+    }
+
+    if (data.type === "pause") {
+      const pc = peers.current.get(peerKey("out", from));
+      if (!pc) return;
+
+      // Mantém a conexão; só para de codificar e enviar para este espectador.
+      pausedViewers.current.add(from);
+      stopAdaptive(from);
+      await setSendingActive(pc, false);
+      rebalanceOutgoing();
       return;
     }
 
@@ -879,6 +946,7 @@ export default function App() {
     adaptiveMonitors.current.clear();
     watchTimers.current.forEach((timer) => window.clearTimeout(timer));
     watchTimers.current.clear();
+    pausedViewers.current.clear();
 
     socket.disconnect();
 
@@ -1038,16 +1106,17 @@ export default function App() {
                         <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
                           <div className="empty-state__icon empty-state__icon--live"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span className="live-dot" /></div>
                           <div><h1>Transmissão disponível</h1><p><strong>{name}</strong> está compartilhando a tela.</p></div>
-                          <button className="button button--primary" onClick={() => watchSharer(id)}>▶ Assistir transmissão</button>
-                          <small>O áudio e o vídeo começam após o seu clique</small>
+                          <button className="button button--primary" onClick={() => watchSharer(id)}>{stream ? "▶ Voltar a assistir" : "▶ Assistir transmissão"}</button>
+                          <small>{stream ? "Você fechou esta transmissão. Ela continua ao vivo para os demais." : "O áudio e o vídeo começam após o seu clique"}</small>
                         </div>
                       ) : !stream ? (
                         <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
+                          <button type="button" className="player__control tile-close" aria-label="Cancelar e não assistir esta transmissão" title="Não assistir (você continua na sala)" onClick={() => stopWatching(id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
                           <div className="empty-state__icon"><span className="spinner" aria-hidden="true" /></div>
                           <div><h1>Conectando à transmissão</h1><p>{name} está compartilhando a tela.</p></div>
                         </div>
                       ) : (
-                        <StagePlayer audioControls pictureInPicture sublabel={sublabel} onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el) { if (el.srcObject !== stream) { el.srcObject = stream; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } } }} />
+                        <StagePlayer audioControls pictureInPicture sublabel={sublabel} onClose={() => stopWatching(id)} onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el) { if (el.srcObject !== stream) { el.srcObject = stream; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } } }} />
                       )}
                     </div>
                   );
