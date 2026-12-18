@@ -32,6 +32,8 @@ const io = new Server(httpServer, {
 type Room = {
   hostId: string;
   participants: Set<string>;
+  // Participantes que estão transmitindo a tela no momento (várias ao mesmo tempo).
+  sharers: Set<string>;
 };
 
 const rooms = new Map<string, Room>();
@@ -56,7 +58,8 @@ io.on("connection", (socket) => {
     if (!room) {
       room = {
         hostId: socket.id,
-        participants: new Set()
+        participants: new Set(),
+        sharers: new Set()
       };
       rooms.set(roomId, room);
     }
@@ -68,7 +71,8 @@ io.on("connection", (socket) => {
       roomId,
       hostId: room.hostId,
       selfId: socket.id,
-      participants: [...room.participants]
+      participants: [...room.participants],
+      sharers: [...room.sharers]
     });
 
     socket.to(roomId).emit("room:user-joined", {
@@ -93,28 +97,24 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("share:stopped", (roomId: string) => {
+  // Qualquer participante pode transmitir; o servidor só mantém a lista
+  // de quem está transmitindo e avisa a sala. A mídia continua ponto a ponto.
+  socket.on("share:started", (roomId: string) => {
     const room = rooms.get(roomId);
 
-    if (
-      room &&
-      room.hostId === socket.id &&
-      room.participants.has(socket.id)
-    ) {
-      io.to(roomId).emit("share:stopped");
-    }
+    if (!room || !room.participants.has(socket.id)) return;
+
+    room.sharers.add(socket.id);
+    socket.to(roomId).emit("share:started", { userId: socket.id });
   });
 
   socket.on("share:stopped", (roomId: string) => {
-  const room = rooms.get(roomId);
+    const room = rooms.get(roomId);
 
-  if (
-    room &&
-    room.hostId === socket.id &&
-    room.participants.has(socket.id)
-  ) {
-    io.to(roomId).emit("share:stopped");
-  }
+    if (!room || !room.participants.has(socket.id)) return;
+
+    room.sharers.delete(socket.id);
+    socket.to(roomId).emit("share:stopped", { userId: socket.id });
   });
 
   socket.on("disconnect", () => {
@@ -122,6 +122,10 @@ io.on("connection", (socket) => {
       if (!room.participants.has(socket.id)) continue;
 
       room.participants.delete(socket.id);
+
+      if (room.sharers.delete(socket.id)) {
+        socket.to(roomId).emit("share:stopped", { userId: socket.id });
+      }
 
       socket.to(roomId).emit("room:user-left", {
         userId: socket.id
@@ -405,4 +409,4 @@ const PORT = process.env.PORT || 3001;
 
 httpServer.listen(Number(PORT), "0.0.0.0", () => {
   console.log(`Servidor rodando na porta ${PORT}`);
-});
+});

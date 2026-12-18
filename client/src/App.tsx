@@ -1,20 +1,39 @@
-
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { CSSProperties, FormEvent } from "react";
 import TurnUsage from "./TurnUsage";
-import StagePlayer from "./StagePlayer"; 
+import StagePlayer from "./StagePlayer";
+import QualitySelect from "./QualitySelect";
+import {
+  applyCaptureConstraints,
+  applyManualEncoding,
+  startAdaptiveQuality,
+  CAPTURE_FRAME_RATE,
+  QUALITY_OPTIONS
+} from "./quality";
+import type { AdaptiveMonitor, Quality } from "./quality";
 import { socket } from "./socket";
 import "./App.css";
 
-type Quality = 
-  | "480p" 
-  | "720p" 
-  | "1080p";
+// Cada par de participantes pode ter duas conexões independentes:
+// "out" (eu transmito para ele) e "in" (eu assisto à transmissão dele).
+// Assim várias pessoas transmitem ao mesmo tempo sem conflito de negociação:
+// quem transmite sempre cria a oferta e quem assiste sempre responde.
+type Direction = "out" | "in";
 
-type SignalData =
+// Papel de quem ENVIA a mensagem de sinalização.
+type SignalRole = "sharer" | "viewer";
+
+type SignalData = (
   | { type: "offer"; sdp: RTCSessionDescriptionInit }
   | { type: "answer"; sdp: RTCSessionDescriptionInit }
-  | { type: "candidate"; candidate: RTCIceCandidateInit };
+  | { type: "candidate"; candidate: RTCIceCandidateInit }
+) & { role?: SignalRole };
+
+const MAX_PARTICIPANTS = 5;
+
+function peerKey(direction: Direction, userId: string) {
+  return `${direction}:${userId}`;
+}
 
 // Usado apenas até o backend responder (ou se ele estiver indisponível).
 // Os servidores STUN/TURN reais (Cloudflare) vêm de /api/ice-servers.
@@ -94,7 +113,7 @@ async function logSelectedCandidate(userId: string, pc: RTCPeerConnection) {
       `[WebRTC] Conexão com ${userId}: candidato ${local?.candidateType ?? "?"} (${local?.protocol ?? "?"})`
     );
   } catch {
-    
+    // As estatísticas aqui são apenas para diagnóstico.
   }
 }
 
@@ -105,57 +124,100 @@ export default function App() {
   const [hostId, setHostId] = useState("");
   const [selfId, setSelfId] = useState("");
   const [participants, setParticipants] = useState<string[]>([]);
+  // Transmissões recebidas, por id de quem transmite.
   const [streams, setStreams] =
     useState<Record<string, MediaStream>>({});
+  // Quem está transmitindo na sala (inclusive antes do vídeo chegar).
+  const [sharers, setSharers] = useState<string[]>([]);
   const [sharing, setSharing] = useState(false);
   const [error, setError] = useState("");
-  const [quality, setQuality] = useState<Quality>("720p");
+  const [quality, setQuality] = useState<Quality>("auto");
+  // Degrau atual da qualidade automática para cada espectador.
+  const [autoLevels, setAutoLevels] = useState<Record<string, string>>({});
   const [watching, setWatching] = useState<Record<string, boolean>>({});
 
 
   const screenRef = useRef<MediaStream | null>(null);
+  // Chave: "out:<id>" ou "in:<id>" (ver peerKey).
   const peers = useRef(new Map<string, RTCPeerConnection>());
   const roomRef = useRef("");
   const hostRef = useRef("");
   const selfRef = useRef("");
   const sharingRef = useRef(false);
+  const qualityRef = useRef<Quality>("auto");
   const makingOffer = useRef<Map<string, boolean>>(new Map());
   const pendingCandidates =
     useRef(new Map<string, RTCIceCandidateInit[]>());
   const iceServersRef = useRef<RTCIceServer[]>(FALLBACK_ICE_SERVERS);
   const iceRestartTried = useRef(new Set<string>());
   const failedTimers = useRef(new Map<string, number>());
+  const adaptiveMonitors = useRef(new Map<string, AdaptiveMonitor>());
 
-  function sendSignal(to: string, data: SignalData) {
+  function sendSignal(to: string, direction: Direction, data: SignalData) {
     socket.emit("signal", {
       roomId: roomRef.current,
       to,
-      data
+      data: { ...data, role: direction === "out" ? "sharer" : "viewer" }
     });
   }
 
-  function clearFailedTimer(userId: string) {
-    const timer = failedTimers.current.get(userId);
+  function clearFailedTimer(key: string) {
+    const timer = failedTimers.current.get(key);
 
     if (timer !== undefined) {
       window.clearTimeout(timer);
-      failedTimers.current.delete(userId);
+      failedTimers.current.delete(key);
     }
   }
 
-  // Host: reinicia o ICE (nova oferta com iceRestart) quando a conexão falha.
+  function stopAdaptive(userId: string) {
+    adaptiveMonitors.current.get(userId)?.stop();
+    adaptiveMonitors.current.delete(userId);
+
+    setAutoLevels((old) => {
+      if (!(userId in old)) return old;
+      const next = { ...old };
+      delete next[userId];
+      return next;
+    });
+  }
+
+  // Aplica a qualidade escolhida à conexão de envio para um espectador.
+  function applyQualityToPeer(userId: string) {
+    const pc = peers.current.get(peerKey("out", userId));
+    stopAdaptive(userId);
+
+    if (!pc || pc.connectionState !== "connected") return;
+
+    const selected = qualityRef.current;
+
+    if (selected === "auto") {
+      const monitor = startAdaptiveQuality(
+        pc,
+        () => screenRef.current?.getVideoTracks()[0]?.getSettings().height ?? 0,
+        (label) => setAutoLevels((old) => old[userId] === label ? old : { ...old, [userId]: label })
+      );
+
+      adaptiveMonitors.current.set(userId, monitor);
+    } else {
+      void applyManualEncoding(pc, selected);
+    }
+  }
+
+  // Quem transmite: reinicia o ICE (nova oferta com iceRestart) quando a conexão falha.
   async function restartIceTo(userId: string) {
-    const pc = peers.current.get(userId);
+    const key = peerKey("out", userId);
+    const pc = peers.current.get(key);
 
     if (
       !pc ||
-      makingOffer.current.get(userId) ||
+      makingOffer.current.get(key) ||
       pc.signalingState !== "stable"
     ) {
       return;
     }
 
-    makingOffer.current.set(userId, true);
+    makingOffer.current.set(key, true);
 
     try {
       pc.restartIce();
@@ -163,117 +225,141 @@ export default function App() {
       const offer = await pc.createOffer({ iceRestart: true });
       await pc.setLocalDescription(offer);
 
-      sendSignal(userId, {
+      sendSignal(userId, "out", {
         type: "offer",
         sdp: pc.localDescription!,
       });
     } catch (err) {
       console.error("Erro ao reiniciar ICE:", err);
     } finally {
-      makingOffer.current.set(userId, false);
+      makingOffer.current.set(key, false);
     }
   }
 
-  function closePeer(userId: string) {
-    peers.current.get(userId)?.close();
-    peers.current.delete(userId);
-    pendingCandidates.current.delete(userId);
-    iceRestartTried.current.delete(userId);
-    clearFailedTimer(userId);
+  function closePeer(userId: string, direction: Direction) {
+    const key = peerKey(direction, userId);
+
+    peers.current.get(key)?.close();
+    peers.current.delete(key);
+    makingOffer.current.delete(key);
+    pendingCandidates.current.delete(key);
+    iceRestartTried.current.delete(key);
+    clearFailedTimer(key);
+
+    if (direction === "out") {
+      stopAdaptive(userId);
+      return;
+    }
 
     setStreams((old) => {
+      if (!(userId in old)) return old;
       const next = { ...old };
       delete next[userId];
       return next;
     });
+  }
+
+  function removeParticipant(userId: string) {
+    closePeer(userId, "out");
+    closePeer(userId, "in");
 
     setParticipants((old) =>
       old.filter((id) => id !== userId)
     );
+    setSharers((old) => old.filter((id) => id !== userId));
+    setWatching((old) => {
+      if (!(userId in old)) return old;
+      const next = { ...old };
+      delete next[userId];
+      return next;
+    });
   }
 
-  function createPeer(userId: string) {
-    const existing = peers.current.get(userId);
+  function createPeer(userId: string, direction: Direction) {
+    const key = peerKey(direction, userId);
+    const existing = peers.current.get(key);
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
       iceServers: iceServersRef.current
     });
-    peers.current.set(userId, pc);
+    peers.current.set(key, pc);
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        sendSignal(userId, {
+        sendSignal(userId, direction, {
           type: "candidate",
           candidate: event.candidate.toJSON()
         });
       }
     };
 
-    
-    pc.ontrack = (event) => {
-      const stream = event.streams[0];
+    if (direction === "in") {
+      pc.ontrack = (event) => {
+        const stream = event.streams[0];
 
-      if (!stream) {
-        console.warn(
-          "[WebRTC] Nenhum stream recebido de:",
-          userId
+        if (!stream) {
+          console.warn(
+            "[WebRTC] Nenhum stream recebido de:",
+            userId
+          );
+          return;
+        }
+
+        console.log(
+          "[WebRTC] Stream recebido de:",
+          userId,
+          stream.getTracks().map((track) => ({
+            kind: track.kind,
+            readyState: track.readyState,
+          }))
         );
-        return;
-      }
 
-      console.log(
-        "[WebRTC] Stream recebido de:",
-        userId,
-        stream.getTracks().map((track) => ({
-          kind: track.kind,
-          readyState: track.readyState,
-        }))
-      );
-
-      setStreams((old) => ({
-        ...old,
-        [userId]: stream,
-      }));
-    };
-
+        setStreams((old) => ({
+          ...old,
+          [userId]: stream,
+        }));
+        setSharers((old) => old.includes(userId) ? old : [...old, userId]);
+      };
+    }
 
     pc.onconnectionstatechange = () => {
+      if (peers.current.get(key) !== pc) return;
+
       if (pc.connectionState === "connected") {
-        clearFailedTimer(userId);
-        iceRestartTried.current.delete(userId);
+        clearFailedTimer(key);
+        iceRestartTried.current.delete(key);
         void logSelectedCandidate(userId, pc);
+
+        if (direction === "out") applyQualityToPeer(userId);
         return;
       }
 
       if (pc.connectionState === "closed") {
-        closePeer(userId);
+        closePeer(userId, direction);
         return;
       }
 
       if (pc.connectionState === "failed") {
-        const isHostSharing =
-          selfRef.current === hostRef.current && sharingRef.current;
-
-        // Uma tentativa de reiniciar o ICE antes de desistir (só o host oferta).
-        if (isHostSharing && !iceRestartTried.current.has(userId)) {
-          iceRestartTried.current.add(userId);
+        // Uma tentativa de reiniciar o ICE antes de desistir (só quem transmite oferta).
+        if (direction === "out" && sharingRef.current && !iceRestartTried.current.has(key)) {
+          iceRestartTried.current.add(key);
           void restartIceTo(userId);
         }
 
-        if (!failedTimers.current.has(userId)) {
+        if (!failedTimers.current.has(key)) {
           const timer = window.setTimeout(() => {
-            failedTimers.current.delete(userId);
+            failedTimers.current.delete(key);
 
             if (
-              peers.current.get(userId) === pc &&
+              peers.current.get(key) === pc &&
               pc.connectionState !== "connected"
             ) {
-              closePeer(userId);
+              closePeer(userId, direction);
             }
           }, PEER_FAILED_GRACE_MS);
 
-          failedTimers.current.set(userId, timer);
+          failedTimers.current.set(key, timer);
         }
       }
     };
@@ -282,13 +368,13 @@ export default function App() {
   }
 
   async function flushCandidates(
-    userId: string,
+    key: string,
     pc: RTCPeerConnection
   ) {
     const candidates =
-      pendingCandidates.current.get(userId) ?? [];
+      pendingCandidates.current.get(key) ?? [];
 
-    pendingCandidates.current.delete(userId);
+    pendingCandidates.current.delete(key);
 
     for (const candidate of candidates) {
       await pc.addIceCandidate(candidate);
@@ -296,19 +382,20 @@ export default function App() {
   }
 
   async function offerTo(userId: string) {
-    if (!screenRef.current) return;
+    if (!screenRef.current || userId === selfRef.current) return;
 
-    const pc = createPeer(userId);
+    const key = peerKey("out", userId);
+    const pc = createPeer(userId, "out");
 
     // Evita iniciar outra negociação simultaneamente.
     if (
-      makingOffer.current.get(userId) ||
+      makingOffer.current.get(key) ||
       pc.signalingState !== "stable"
     ) {
       return;
     }
 
-    makingOffer.current.set(userId, true);
+    makingOffer.current.set(key, true);
 
     try {
       const senders = pc.getSenders();
@@ -326,25 +413,41 @@ export default function App() {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      sendSignal(userId, {
+      sendSignal(userId, "out", {
         type: "offer",
         sdp: pc.localDescription!,
       });
     } catch (err) {
       console.error("Erro ao criar oferta:", err);
     } finally {
-      makingOffer.current.set(userId, false);
+      makingOffer.current.set(key, false);
     }
+  }
+
+  // Descobre a qual conexão local a mensagem pertence.
+  function directionFor(from: string, data: SignalData): Direction {
+    const role =
+      data.role ??
+      (data.type === "offer"
+        ? "sharer"
+        : data.type === "answer"
+          ? "viewer"
+          : peers.current.has(peerKey("in", from)) ? "sharer" : "viewer");
+
+    return role === "sharer" ? "in" : "out";
   }
 
   async function handleSignal(
     from: string,
     data: SignalData
   ) {
-    try {
-      const pc = createPeer(from);
+    const direction = directionFor(from, data);
+    const key = peerKey(direction, from);
 
+    try {
       if (data.type === "offer") {
+        const pc = createPeer(from, "in");
+
         if (pc.signalingState !== "stable") {
           console.warn(
             "Oferta recebida durante outra negociação:",
@@ -354,35 +457,39 @@ export default function App() {
         }
 
         await pc.setRemoteDescription(data.sdp);
-        await flushCandidates(from, pc);
+        await flushCandidates(key, pc);
 
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
 
-        sendSignal(from, {
+        sendSignal(from, "in", {
           type: "answer",
           sdp: pc.localDescription!,
         });
       } else if (data.type === "answer") {
-        if (pc.signalingState !== "have-local-offer") {
+        const pc = peers.current.get(key);
+
+        if (!pc || pc.signalingState !== "have-local-offer") {
           console.warn(
             "Resposta recebida fora de ordem:",
-            pc.signalingState
+            pc?.signalingState
           );
           return;
         }
 
         await pc.setRemoteDescription(data.sdp);
-        await flushCandidates(from, pc);
+        await flushCandidates(key, pc);
       } else if (data.type === "candidate") {
-        if (pc.remoteDescription) {
+        const pc = peers.current.get(key);
+
+        if (pc?.remoteDescription) {
           await pc.addIceCandidate(data.candidate);
         } else {
           const list =
-            pendingCandidates.current.get(from) ?? [];
+            pendingCandidates.current.get(key) ?? [];
 
           list.push(data.candidate);
-          pendingCandidates.current.set(from, list);
+          pendingCandidates.current.set(key, list);
         }
       }
     } catch (err) {
@@ -406,20 +513,41 @@ export default function App() {
           : [...old, message.userId]
       );
 
-      if (
-        selfRef.current === hostRef.current &&
-        sharingRef.current
-      ) {
+      if (sharingRef.current) {
         void offerTo(message.userId);
       }
     }
 
-    function onShareStopped() {
-    setStreams({});
+    function onShareStarted(message: { userId: string }) {
+      setSharers((old) =>
+        old.includes(message.userId) ? old : [...old, message.userId]
+      );
+    }
+
+    function onShareStopped(message?: { userId?: string }) {
+      const userId = message?.userId;
+
+      // Servidor antigo (sem id): encerra todas as transmissões recebidas.
+      const stopped = userId
+        ? [userId]
+        : [...peers.current.keys()]
+          .filter((key) => key.startsWith("in:"))
+          .map((key) => key.slice(3));
+
+      for (const id of stopped) {
+        closePeer(id, "in");
+      }
+
+      setSharers((old) => old.filter((id) => !stopped.includes(id)));
+      setWatching((old) => {
+        const next = { ...old };
+        for (const id of stopped) delete next[id];
+        return next;
+      });
     }
 
     function onUserLeft(message: { userId: string }) {
-      closePeer(message.userId);
+      removeParticipant(message.userId);
     }
 
     function onRoomClosed() {
@@ -427,31 +555,35 @@ export default function App() {
       setError("O anfitrião encerrou a sala.");
     }
 
+    function onDisconnect(reason: string) {
+      // "io client disconnect" = saída intencional (leaveRoom).
+      if (reason === "io client disconnect" || !roomRef.current) return;
+
+      leaveRoom();
+      setError("A conexão com o servidor caiu. Entre na sala novamente.");
+    }
+
+    socket.on("share:started", onShareStarted);
     socket.on("share:stopped", onShareStopped);
     socket.on("signal", onSignal);
     socket.on("room:user-joined", onUserJoined);
     socket.on("room:user-left", onUserLeft);
     socket.on("room:closed", onRoomClosed);
+    socket.on("disconnect", onDisconnect);
 
     return () => {
+      socket.off("share:started", onShareStarted);
       socket.off("share:stopped", onShareStopped);
       socket.off("signal", onSignal);
       socket.off("room:user-joined", onUserJoined);
       socket.off("room:user-left", onUserLeft);
       socket.off("room:closed", onRoomClosed);
+      socket.off("disconnect", onDisconnect);
     };
   });
 
-  
-  async function captureScreen(quality: Quality) {
-    const resolutions = {
-      "480p": { width: 854, height: 480 },
-      "720p": { width: 1280, height: 720 },
-      "1080p": { width: 1920, height: 1080 },
-    };
 
-    const resolution = resolutions[quality];
-
+  async function captureScreen(selected: Quality) {
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: true,
       audio: true,
@@ -459,31 +591,43 @@ export default function App() {
 
     const videoTrack = stream.getVideoTracks()[0];
 
-    try {
-      await videoTrack.applyConstraints({
-        width: { ideal: resolution.width },
-        height: { ideal: resolution.height },
-        frameRate: { ideal: 30, max: 30 },
-      });
-    } catch (err) {
-      console.warn("Não foi possível aplicar todas as configurações:", err);
-    }
+    await applyCaptureConstraints(videoTrack, selected);
 
-    console.log("Qualidade selecionada:", quality);
+    console.log("Qualidade selecionada:", selected);
     console.log("Configurações reais da captura:", videoTrack.getSettings());
 
     screenRef.current = stream;
     return stream;
   }
 
+  // Troca a qualidade a qualquer momento, inclusive durante a transmissão,
+  // sem renegociar as conexões.
+  function changeQuality(next: Quality) {
+    setQuality(next);
+    qualityRef.current = next;
+
+    const track = screenRef.current?.getVideoTracks()[0];
+    if (!sharingRef.current || !track) return;
+
+    void applyCaptureConstraints(track, next).then(() => {
+      for (const key of peers.current.keys()) {
+        if (key.startsWith("out:")) applyQualityToPeer(key.slice(4));
+      }
+    });
+  }
+
 
   async function toggleFullscreen(element: HTMLElement | null) {
     if (!element) return;
 
-    if (document.fullscreenElement === element) {
-      await document.exitFullscreen();
-    } else {
-      await element.requestFullscreen();
+    try {
+      if (document.fullscreenElement === element) {
+        await document.exitFullscreen();
+      } else {
+        await element.requestFullscreen();
+      }
+    } catch (err) {
+      console.warn("Tela cheia indisponível:", err);
     }
   }
 
@@ -513,6 +657,7 @@ export default function App() {
       hostId: string;
       selfId: string;
       participants: string[];
+      sharers?: string[];
     }) => {
       if (result.error) {
         setError(result.error);
@@ -527,11 +672,12 @@ export default function App() {
       setHostId(result.hostId);
       setSelfId(result.selfId);
       setParticipants(result.participants);
+      setSharers(result.sharers ?? []);
       setJoined(true);
     });
   }
 
-  
+
   async function createRoom() {
     try {
       const serverUrl = import.meta.env.VITE_SERVER_URL.replace(/\/+$/, "");
@@ -559,10 +705,12 @@ export default function App() {
     void joinRoom(inputRoom.trim());
   }
 
-  
+
   async function startSharing() {
+    if (sharingRef.current) return;
+
     try {
-      const stream = await captureScreen(quality);
+      const stream = await captureScreen(qualityRef.current);
 
       console.log("Faixas de vídeo:", stream.getVideoTracks().length);
       console.log("Faixas de áudio:", stream.getAudioTracks().length);
@@ -577,8 +725,11 @@ export default function App() {
 
       sharingRef.current = true;
       setSharing(true);
+      setError("");
 
       stream.getVideoTracks()[0].onended = stopSharing;
+
+      socket.emit("share:started", roomRef.current);
 
       for (const userId of participants) {
         if (userId !== selfRef.current) {
@@ -591,11 +742,12 @@ export default function App() {
     }
   }
 
+  // Para apenas a MINHA transmissão; as transmissões dos outros continuam.
   function stopSharing() {
-    if (roomRef.current && selfRef.current === hostRef.current) {
+    if (roomRef.current && sharingRef.current) {
       socket.emit("share:stopped", roomRef.current);
     }
-    
+
     screenRef.current?.getTracks().forEach((track) => {
       track.stop();
     });
@@ -604,19 +756,22 @@ export default function App() {
     sharingRef.current = false;
     setSharing(false);
 
-    peers.current.forEach((pc) => pc.close());
-    peers.current.clear();
-    pendingCandidates.current.clear();
-    iceRestartTried.current.clear();
-    failedTimers.current.forEach((timer) => window.clearTimeout(timer));
-    failedTimers.current.clear();
-    setStreams({});
+    for (const key of [...peers.current.keys()]) {
+      if (key.startsWith("out:")) closePeer(key.slice(4), "out");
+    }
   }
 
   function leaveRoom() {
     stopSharing();
     peers.current.forEach((pc) => pc.close());
     peers.current.clear();
+    makingOffer.current.clear();
+    pendingCandidates.current.clear();
+    iceRestartTried.current.clear();
+    failedTimers.current.forEach((timer) => window.clearTimeout(timer));
+    failedTimers.current.clear();
+    adaptiveMonitors.current.forEach((monitor) => monitor.stop());
+    adaptiveMonitors.current.clear();
 
     socket.disconnect();
 
@@ -627,10 +782,13 @@ export default function App() {
     setJoined(false);
     setParticipants([]);
     setStreams({});
+    setSharers([]);
+    setWatching({});
+    setAutoLevels({});
     setRoomId("");
   }
 
-  
+
   // Renova as credenciais TURN antes de expirarem e aplica nas conexões abertas.
   useEffect(() => {
     if (!joined) return;
@@ -665,7 +823,6 @@ export default function App() {
   },
   []);
 
-const isHost = selfId === hostId;
 
   if (!joined) {
     return (
@@ -687,18 +844,47 @@ const isHost = selfId === hostId;
               <button className="button button--secondary" type="submit">Entrar</button>
             </form>
             {error && <p className="error">{error}</p>}
-            <p className="home-footnote">Até 5 participantes por sala · Sem instalação</p>
+            <p className="home-footnote">Até {MAX_PARTICIPANTS} participantes por sala · Sem instalação</p>
           </section>
         </main>
       </div>
     );
   }
 
-  const remoteEntries = Object.entries(streams);
-  const remoteEntry = remoteEntries[0];
-  const remoteStream = remoteEntry?.[1];
-  const remoteId = remoteEntry?.[0];
-  const isSharingScreen = isHost && sharing && !!screenRef.current;
+  function participantName(id: string) {
+    return id === selfId ? "Você" : `Participante ${id.slice(0, 4)}`;
+  }
+
+  // Uma "tile" por transmissão: a minha (prévia) e a de cada participante que transmite.
+  const remoteSharers = participants.filter(
+    (id) => id !== selfId && (sharers.includes(id) || !!streams[id])
+  );
+  for (const id of Object.keys(streams)) {
+    if (!remoteSharers.includes(id)) remoteSharers.push(id);
+  }
+
+  const isSharingScreen = sharing && !!screenRef.current;
+  const tileCount = remoteSharers.length + (isSharingScreen ? 1 : 0);
+  const gridColumns = tileCount <= 1 ? 1 : tileCount <= 4 ? 2 : 3;
+  const gridRows = Math.max(1, Math.ceil(tileCount / gridColumns));
+  const compactTiles = tileCount > 1;
+
+  const qualityLabel =
+    QUALITY_OPTIONS.find((option) => option.value === quality)?.label ?? quality;
+
+  // Na qualidade automática, mostra o(s) degrau(s) em uso pelos espectadores.
+  const autoHeights = [...new Set(Object.values(autoLevels))]
+    .sort((a, b) => parseInt(a) - parseInt(b));
+  const autoDetail =
+    quality === "auto" && sharing && autoHeights.length > 0
+      ? autoHeights.length === 1
+        ? autoHeights[0]
+        : `${autoHeights[0]}–${autoHeights[autoHeights.length - 1]}`
+      : undefined;
+
+  const shareButton = (
+    <button className={`button ${sharing ? "button--secondary" : "button--primary"}`} onClick={() => sharing ? stopSharing() : void startSharing()}>{sharing ? "■ Parar compartilhamento" : "▣ Compartilhar tela"}</button>
+  );
 
   return (
     <div className="app-shell">
@@ -714,56 +900,81 @@ const isHost = selfId === hostId;
       <main className="main">
         <section className="workspace">
           <div className="toolbar">
-            <label className={`quality-control ${sharing ? "is-disabled" : ""}`}>
-              <span className="quality-control__label">Qualidade</span>
-              <span className="quality-control__select"><select aria-label="Qualidade da transmissão" disabled={!isHost || sharing} value={quality} onChange={(e) => setQuality(e.target.value as Quality)}><option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option></select><span className="select-chevron">⌄</span></span>
-            </label>
+            <QualitySelect value={quality} onChange={changeQuality} detail={autoDetail} />
             <div className="toolbar__actions">
-              {isHost && <button className={`button ${sharing ? "button--secondary" : "button--primary"}`} onClick={() => sharing ? stopSharing() : void startSharing()}>{sharing ? "■ Parar compartilhamento" : "▣ Compartilhar tela"}</button>}
+              {shareButton}
               <button className="button button--danger" onClick={leaveRoom}>↪ <span className="leave-label">Sair da sala</span></button>
             </div>
           </div>
 
-          <div className={`stage${isSharingScreen || (remoteStream && remoteId && watching[remoteId]) ? " stage--playing" : ""}`} ref={(el) => { if (el) { /* fullscreen target */ } }}>
-            {isSharingScreen ? (
-              <StagePlayer key="local" muted sublabel="Sua tela" onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el && screenRef.current && el.srcObject !== screenRef.current) el.srcObject = screenRef.current; }} />
-            ) : remoteStream && remoteId && !watching[remoteId] ? (
-              <div className="empty-state transmission-state">
-                <div className="empty-state__icon empty-state__icon--live"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span className="live-dot" /></div>
-                <div><h1>Transmissão disponível</h1><p>Uma tela está pronta para ser exibida nesta sala.</p></div>
-                <button className="button button--primary" onClick={() => setWatching((old) => ({ ...old, [remoteId]: true }))}>▶ Assistir transmissão</button>
-                <small>O áudio e o vídeo começam após o seu clique</small>
+          <div className={`stage${tileCount > 0 ? " stage--playing stage--grid" : ""}`}>
+            {tileCount > 0 ? (
+              <div
+                className={`stage-grid${compactTiles ? " stage-grid--multi" : ""}`}
+                data-count={tileCount}
+                style={{ "--cols": gridColumns, "--rows": gridRows } as CSSProperties}
+              >
+                {isSharingScreen && (
+                  <div className="stage-tile" key="local">
+                    <StagePlayer muted sublabel="Sua tela" onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el && screenRef.current && el.srcObject !== screenRef.current) el.srcObject = screenRef.current; }} />
+                  </div>
+                )}
+
+                {remoteSharers.map((id) => {
+                  const stream = streams[id];
+                  const name = participantName(id);
+                  const sublabel = id === hostId ? `${name} · Anfitrião` : name;
+
+                  return (
+                    <div className="stage-tile" key={id}>
+                      {!stream ? (
+                        <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
+                          <div className="empty-state__icon"><span className="spinner" aria-hidden="true" /></div>
+                          <div><h1>Conectando à transmissão</h1><p>{name} está compartilhando a tela.</p></div>
+                        </div>
+                      ) : !watching[id] ? (
+                        <div className={`empty-state transmission-state${compactTiles ? " empty-state--compact" : ""}`}>
+                          <div className="empty-state__icon empty-state__icon--live"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span className="live-dot" /></div>
+                          <div><h1>Transmissão disponível</h1><p><strong>{name}</strong> está compartilhando a tela.</p></div>
+                          <button className="button button--primary" onClick={() => setWatching((old) => ({ ...old, [id]: true }))}>▶ Assistir transmissão</button>
+                          <small>O áudio e o vídeo começam após o seu clique</small>
+                        </div>
+                      ) : (
+                        <StagePlayer audioControls pictureInPicture sublabel={sublabel} onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el) { if (el.srcObject !== stream) { el.srcObject = stream; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } } }} />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ) : remoteStream && remoteId && watching[remoteId] ? (
-              <StagePlayer key="remote" onToggleFullscreen={toggleFullscreen} attach={(el) => { if (el) { if (el.srcObject !== remoteStream) el.srcObject = remoteStream; el.muted = false; void el.play().catch((err) => console.error("Erro ao iniciar vídeo remoto:", err)); } }} />
             ) : (
               <div className="empty-state">
                 <div className="empty-state__icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
-                <div><h1>Ninguém está compartilhando a tela</h1><p>Quando alguém iniciar uma transmissão, ela aparecerá aqui.</p></div>
-                {isHost && <button className="button button--primary" onClick={() => void startSharing()}>▣ Compartilhar tela</button>}
+                <div><h1>Ninguém está compartilhando a tela</h1><p>Quando alguém iniciar uma transmissão, ela aparecerá aqui. Várias pessoas podem transmitir ao mesmo tempo.</p></div>
+                {shareButton}
               </div>
             )}
           </div>
-          <footer className="stage-footer"><span>Protegido por conexão ponto a ponto</span><span className="stage-footer__quality">{quality} · 30 FPS</span></footer>
+          <footer className="stage-footer"><span>Protegido por conexão ponto a ponto{tileCount > 1 ? ` · ${tileCount} transmissões` : ""}</span><span className="stage-footer__quality">{sharing ? `Sua transmissão: ${qualityLabel}${autoDetail ? ` (${autoDetail})` : ""} · ${CAPTURE_FRAME_RATE} FPS` : `${qualityLabel} · ${CAPTURE_FRAME_RATE} FPS`}</span></footer>
           {error && <p className="error">{error}</p>}
         </section>
 
-        <div className="side-column">  {/* NOVO */}
+        <div className="side-column">
         <aside className="participants-panel">
-          <div className="participants-panel__header"><div><span className="eyebrow">NESTA SALA</span><h2>Participantes</h2></div><span className="participant-count">{participants.length}/5</span></div>
+          <div className="participants-panel__header"><div><span className="eyebrow">NESTA SALA</span><h2>Participantes</h2></div><span className="participant-count">{participants.length}/{MAX_PARTICIPANTS}</span></div>
           <div className="participant-list">
             {participants.map((id) => {
               const participantIsHost = id === hostId;
               const participantIsSelf = id === selfId;
-              const label = participantIsSelf ? "Você" : `Participante ${id.slice(0, 4)}`;
-              return <div className="participant" key={id}><div className="avatar"><span>{participantIsSelf ? "V" : "P"}</span><i /></div><div className="participant__identity"><strong>{label}</strong><span>{participantIsSelf ? "Sua conexão" : "Na sala"}</span></div>{participantIsHost && <span className="host-badge">Anfitrião</span>}</div>;
+              const participantIsSharing = participantIsSelf ? sharing : sharers.includes(id) || !!streams[id];
+              const label = participantName(id);
+              return <div className="participant" key={id}><div className="avatar"><span>{participantIsSelf ? "V" : "P"}</span><i /></div><div className="participant__identity"><strong>{label}</strong><span className={participantIsSharing ? "participant__status--live" : undefined}>{participantIsSharing ? "Transmitindo" : participantIsSelf ? "Sua conexão" : "Na sala"}</span></div>{participantIsHost && <span className="host-badge">Anfitrião</span>}</div>;
             })}
             {participants.length === 0 && <p className="participant-empty">Nenhum participante conectado.</p>}
           </div>
-          <div className="participants-panel__tip"><span className="tip-icon">ⓘ</span><p>Compartilhe o link para convidar pessoas. <strong>Até 5 participantes.</strong></p></div>
+          <div className="participants-panel__tip"><span className="tip-icon">ⓘ</span><p>Compartilhe o link para convidar pessoas. <strong>Até {MAX_PARTICIPANTS} participantes.</strong></p></div>
         </aside>
-        <TurnUsage />  {/* NOVO */}
-        </div>  {/* NOVO */}
+        <TurnUsage />
+        </div>
       </main>
     </div>
   );

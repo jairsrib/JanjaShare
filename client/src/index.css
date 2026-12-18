@@ -80,7 +80,6 @@ select:focus-visible {
 .connection,
 .toolbar__actions,
 .button,
-.quality-control__select,
 .stage__status,
 .participant-count,
 .participants-panel__tip,
@@ -268,47 +267,6 @@ select:focus-visible {
 .button--ghost {
   border-color: var(--border);
   background: transparent;
-}
-
-.quality-control {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.quality-control__label {
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.quality-control__select {
-  position: relative;
-}
-
-.quality-control select {
-  height: 38px;
-  min-width: 96px;
-  padding: 0 32px 0 12px;
-  appearance: none;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--panel);
-  color: var(--text);
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.quality-control__select .icon {
-  position: absolute;
-  right: 10px;
-  color: var(--muted);
-  pointer-events: none;
-}
-
-.quality-control.is-disabled {
-  opacity: 0.55;
 }
 
 .stage {
@@ -716,7 +674,7 @@ select:focus-visible {
   .brand__name,
   .connection span,
   .copy-label,
-  .quality-control__label,
+  .quality-select__label,
   .stage-footer {
     display: none;
   }
