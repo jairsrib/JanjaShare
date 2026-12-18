@@ -56,6 +56,27 @@ const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
 // As credenciais TURN duram 24h no backend; renovamos bem antes disso.
 const ICE_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
+// Convites usam "/?room=CODIGO". Sem React Router: a URL é ajustada com a History API,
+// sem recarregar a página.
+function getRoomFromUrl() {
+  return new URLSearchParams(window.location.search).get("room")?.trim() ?? "";
+}
+
+function setRoomInUrl(roomId: string) {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("room") === roomId) return;
+
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set("room", roomId);
+  window.history.replaceState(null, "", url);
+}
+
+function clearRoomFromUrl() {
+  if (!window.location.search && !window.location.hash) return;
+  window.history.replaceState(null, "", window.location.pathname);
+}
+
 // Tempo que esperamos uma conexão "failed" se recuperar antes de descartá-la.
 const PEER_FAILED_GRACE_MS = 15_000;
 
@@ -166,6 +187,8 @@ export default function App() {
   const failedTimers = useRef(new Map<string, number>());
   const adaptiveMonitors = useRef(new Map<string, AdaptiveMonitor>());
   const watchTimers = useRef(new Map<string, number>());
+  // Incrementa a cada entrada/saída; respostas de uma sessão antiga são ignoradas.
+  const sessionRef = useRef(0);
   // Quem transmite: espectadores que fecharam a transmissão (conexão mantida, envio pausado).
   const pausedViewers = useRef(new Set<string>());
 
@@ -212,6 +235,9 @@ export default function App() {
   }
 
   function sendSignal(to: string, direction: Direction, data: SignalData) {
+    // Desconectado, o socket.io guardaria a mensagem para a próxima sessão.
+    if (!socket.connected || !roomRef.current) return;
+
     socket.emit("signal", {
       roomId: roomRef.current,
       to,
@@ -573,6 +599,8 @@ export default function App() {
     from: string,
     data: SignalData
   ) {
+    const session = sessionRef.current;
+
     // Pedidos de espectadores (só fazem sentido para quem está transmitindo).
     if (data.type === "watch") {
       console.log("[WebRTC] Pedido para assistir recebido de:", from, sharingRef.current ? "" : "(ignorado: não estou transmitindo)");
@@ -672,7 +700,10 @@ export default function App() {
       }
     } catch (err) {
       console.error("Erro na conexão WebRTC:", err);
-      setError("Não foi possível estabelecer a conexão.");
+      // Uma negociação interrompida pela saída da sala não é erro para o usuário.
+      if (session === sessionRef.current && roomRef.current) {
+        setError("Não foi possível estabelecer a conexão.");
+      }
     }
   }
 
@@ -725,17 +756,19 @@ export default function App() {
       removeParticipant(message.userId);
     }
 
-    function onRoomClosed() {
-      leaveRoom();
-      setError("O anfitrião encerrou a sala.");
+    function onRoomClosed(message?: { roomId?: string }) {
+      // Ignora avisos de uma sala que não é mais a atual (ou se já saí).
+      if (!roomRef.current) return;
+      if (message?.roomId && message.roomId !== roomRef.current) return;
+
+      leaveRoom("O anfitrião encerrou a sala.");
     }
 
     function onDisconnect(reason: string) {
       // "io client disconnect" = saída intencional (leaveRoom).
       if (reason === "io client disconnect" || !roomRef.current) return;
 
-      leaveRoom();
-      setError("A conexão com o servidor caiu. Entre na sala novamente.");
+      leaveRoom("A conexão com o servidor caiu. Entre na sala novamente.");
     }
 
     socket.on("share:started", onShareStarted);
@@ -807,6 +840,9 @@ export default function App() {
   }
 
   async function joinRoom(id: string) {
+    // Cada tentativa de entrar é uma "sessão". Se o usuário sair (ou outra entrada
+    // começar) enquanto esta ainda espera a rede, ela é abandonada.
+    const session = ++sessionRef.current;
     setError("");
 
     if (!socket.connected) {
@@ -814,17 +850,30 @@ export default function App() {
     }
 
     if (!socket.connected) {
-      await new Promise<void>((resolve, reject) => {
-        socket.once("connect", () => resolve());
-        socket.once("connect_error", () =>
-          reject(new Error("Não foi possível conectar ao servidor."))
-        );
-      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          socket.once("connect", () => resolve());
+          socket.once("connect_error", () =>
+            reject(new Error("Não foi possível conectar ao servidor."))
+          );
+        });
+      } catch (err) {
+        if (session === sessionRef.current) {
+          console.error(err);
+          setError("Não foi possível conectar ao servidor.");
+        }
+        return;
+      }
     }
 
     // Precisa estar pronto antes de qualquer RTCPeerConnection ser criado.
     const iceServers = await fetchIceServers();
     if (iceServers) iceServersRef.current = iceServers;
+
+    // Não envia o pedido se a sessão foi abandonada ou o socket caiu: o socket.io
+    // guardaria a mensagem e a enviaria na próxima conexão, colocando o usuário
+    // de volta na sala antiga sem ele saber.
+    if (session !== sessionRef.current || !socket.connected) return;
 
     socket.emit("room:join", id, (result: {
       error?: string;
@@ -835,10 +884,15 @@ export default function App() {
       sharers?: string[];
       maxParticipants?: number;
     }) => {
+      if (session !== sessionRef.current) return;
+
       if (result.error) {
         setError(result.error);
         return;
       }
+
+      // A URL passa a refletir a sala atual (recarregar a página volta para ela).
+      setRoomInUrl(result.roomId);
 
       roomRef.current = result.roomId;
       hostRef.current = result.hostId;
@@ -933,7 +987,13 @@ export default function App() {
     }
   }
 
-  function leaveRoom() {
+  // Sai da sala (pelo botão, porque o anfitrião encerrou ou porque a conexão caiu) e
+  // volta a página inicial ao estado original. `notice` só é usado quando a saída não
+  // foi escolhida pelo usuário, para explicar o motivo; some na próxima ação.
+  function leaveRoom(notice = "") {
+    // Invalida entradas em andamento e respostas atrasadas da sessão anterior.
+    sessionRef.current += 1;
+
     stopSharing();
     peers.current.forEach((pc) => pc.close());
     peers.current.clear();
@@ -949,10 +1009,15 @@ export default function App() {
     pausedViewers.current.clear();
 
     socket.disconnect();
+    // O socket.io não descarta o que estava na fila ao desconectar: sem isso, uma
+    // mensagem da sala antiga (ex.: "room:join") seria enviada na próxima conexão.
+    socket.sendBuffer = [];
+    socket.receiveBuffer = [];
 
     roomRef.current = "";
     hostRef.current = "";
     selfRef.current = "";
+    qualityRef.current = "auto";
 
     setJoined(false);
     setParticipants([]);
@@ -961,6 +1026,14 @@ export default function App() {
     setWatching({});
     setAutoLevels({});
     setRoomId("");
+    setHostId("");
+    setSelfId("");
+    setQuality("auto");
+
+    // Página inicial limpa: "/" sem ?room=, campo vazio e só o aviso desta saída.
+    clearRoomFromUrl();
+    setInputRoom("");
+    setError(notice);
   }
 
 
@@ -986,10 +1059,9 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [joined]);
 
+  // Link de convite (/?room=CODIGO): entra direto na sala.
   useEffect(() => {
-    const room = new URLSearchParams(
-      window.location.search
-    ).get("room");
+    const room = getRoomFromUrl();
 
     if (room) {
       setInputRoom(room);
@@ -1078,7 +1150,7 @@ export default function App() {
             <QualitySelect value={quality} onChange={changeQuality} detail={autoDetail} />
             <div className="toolbar__actions">
               {shareButton}
-              <button className="button button--danger" onClick={leaveRoom}>↪ <span className="leave-label">Sair da sala</span></button>
+              <button className="button button--danger" onClick={() => leaveRoom()}>↪ <span className="leave-label">Sair da sala</span></button>
             </div>
           </div>
 

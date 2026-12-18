@@ -105,7 +105,7 @@ io.on("connection", (socket) => {
                 userId: socket.id
             });
             if (room.hostId === socket.id) {
-                io.to(roomId).emit("room:closed");
+                io.to(roomId).emit("room:closed", { roomId });
                 rooms.delete(roomId);
             }
             else if (room.participants.size === 0) {
